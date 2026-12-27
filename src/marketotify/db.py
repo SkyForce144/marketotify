@@ -67,6 +67,18 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_outbox_due
                     ON outbox(status, next_attempt_at, created_at);
+                CREATE TABLE IF NOT EXISTS slack_outbox (
+                    event_key TEXT PRIMARY KEY,
+                    marketplace TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_slack_outbox_due
+                    ON slack_outbox(status, next_attempt_at);
                 CREATE TABLE IF NOT EXISTS chat_cursors (
                     marketplace TEXT NOT NULL,
                     account_id TEXT NOT NULL,
@@ -121,10 +133,10 @@ class Database:
         self.set_meta("paused", "1" if value else "0")
 
     # --- seen / outbox ---
-    def accept_event(self, event: IncomingMessage, payload: dict[str, Any]) -> bool:
+    def accept_event(self, event: IncomingMessage, payload: dict[str, Any], *, slack_payload: dict[str, Any] | None = None) -> bool:
         """Атомарно: пометить seen + поставить в outbox. False, если уже был."""
         key = event.event_key
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute("SELECT 1 FROM seen_events WHERE event_key=?", (key,))
             if cur.fetchone():
                 return False
@@ -137,6 +149,11 @@ class Database:
                 "INSERT INTO outbox(event_key,kind,marketplace,payload,status,next_attempt_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                 (key, "message", event.marketplace, json.dumps(payload, ensure_ascii=False), "queued", ts, ts, ts),
             )
+            if slack_payload is not None:
+                self._conn.execute(
+                    "INSERT INTO slack_outbox(event_key,marketplace,payload,status,next_attempt_at,updated_at) VALUES(?,?,?,?,?,?)",
+                    (key, event.marketplace, json.dumps(slack_payload, ensure_ascii=False), "queued", ts, ts),
+                )
             self._conn.commit()
             return True
 
@@ -246,6 +263,55 @@ class Database:
             self._conn.execute(
                 "UPDATE outbox SET status='failed', last_error=?, updated_at=? WHERE id=?",
                 (error[:500], _now(), outbox_id),
+            )
+            self._conn.commit()
+
+    # --- Slack: отдельная очередь, никогда не повторяет Telegram ---
+    def claim_slack_due(self) -> dict[str, Any] | None:
+        if self.paused:
+            return None
+        now = _now()
+        with self._lock:
+            if float(self.get_meta("slack_not_before", "0") or "0") > now:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM slack_outbox WHERE status='queued' AND next_attempt_at<=? ORDER BY next_attempt_at,event_key LIMIT 1",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            cur = self._conn.execute(
+                "UPDATE slack_outbox SET status='sending',attempts=attempts+1,updated_at=? WHERE event_key=? AND status='queued'",
+                (now, row["event_key"]),
+            )
+            self._conn.commit()
+            if not cur.rowcount:
+                return None
+            item = dict(row)
+            item["attempts"] += 1
+            item["payload"] = json.loads(row["payload"])
+            return item
+
+    def finish_slack(self, key: str, status: str, error: str | None = None, delay: float = 0) -> None:
+        if status not in {"queued", "sent", "unknown", "failed"}:
+            raise ValueError("Invalid Slack outbox status")
+        now = _now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE slack_outbox SET status=?,last_error=?,next_attempt_at=?,updated_at=? WHERE event_key=? AND status='sending'",
+                (status, (error or "")[:500], now + max(0, delay), now, key),
+            )
+            self._conn.commit()
+
+    def slack_rate_limit(self, delay: float) -> None:
+        self.set_meta("slack_not_before", str(_now() + max(1, delay)))
+
+    def recover_slack_inflight(self) -> None:
+        # Crash после отправки: нельзя знать доставилось ли, не дублируем.
+        with self._lock:
+            self._conn.execute(
+                "UPDATE slack_outbox SET status='unknown',last_error='Прерванная отправка',updated_at=? WHERE status='sending'",
+                (_now(),),
             )
             self._conn.commit()
 
@@ -383,5 +449,7 @@ class Database:
                 "outbox_sent": count("SELECT COUNT(*) FROM outbox WHERE status='sent'"),
                 "outbox_unknown": count("SELECT COUNT(*) FROM outbox WHERE status='unknown'"),
                 "outbox_failed": count("SELECT COUNT(*) FROM outbox WHERE status='failed'"),
+                **{f"slack_{status}": count("SELECT COUNT(*) FROM slack_outbox WHERE status=?", (status,))
+                   for status in ("queued", "sending", "sent", "unknown", "failed")},
                 "paused": self.paused,
             }

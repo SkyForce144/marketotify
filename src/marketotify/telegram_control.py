@@ -119,6 +119,7 @@ class TelegramControlBot:
                 f"В очереди: {s['outbox_queued']}",
                 f"Неопределённый результат: {s['outbox_unknown']}",
                 f"Провалено: {s['outbox_failed']}",
+                *([f"Slack: отправлено {s['slack_sent']}, очередь {s['slack_queued']}, неизвестно {s['slack_unknown']}, ошибок {s['slack_failed']}"] if self.settings.slack_enabled else []),
                 f"Пауза: {'да' if s['paused'] else 'нет'}",
             ]
         )

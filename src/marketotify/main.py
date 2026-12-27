@@ -13,6 +13,7 @@ from .connectors.playerok import PlayerOKConnector
 from .db import Database
 from .logging_setup import setup_logging
 from .security import sanitize
+from .slack_client import SlackWebhook, SlackError, valid_slack_webhook
 from .telegram_client import TelegramBot, TelegramError
 
 logger = logging.getLogger("marketotify.main")
@@ -65,9 +66,14 @@ async def _run_once(settings) -> int:
         if bot is not None:
             sent = await app._drain_once()
             print(f"Отправлено в Telegram: {sent}")
+        if app.slack is not None:
+            db.recover_slack_inflight()
+            sent = await app._drain_slack_once()
+            print(f"Отправлено в Slack: {sent}")
         print(f"Итого новых: {total}")
         return 0
     finally:
+        await app.close_slack()
         if bot:
             await bot.close()
         for connector in app.connectors.values():
@@ -96,6 +102,23 @@ async def _test_telegram(settings) -> int:
         return 1
     finally:
         await bot.close()
+
+
+async def _test_slack(settings) -> int:
+    if not settings.slack_enabled or not valid_slack_webhook(settings.slack_webhook_url):
+        print("Задайте SLACK_ENABLED=true и SLACK_WEBHOOK_URL в .env")
+        return 1
+    client = SlackWebhook(settings.slack_webhook_url)
+    try:
+        await client.send({"text": "MARKETNOTIFY | TEST — доставка Slack работает. Это не заказ.", "mrkdwn": False,
+                           "unfurl_links": False, "unfurl_media": False})
+        print("Тестовое сообщение Slack принято (HTTP 200 ok).")
+        return 0
+    except SlackError as exc:
+        print(f"Ошибка Slack: {sanitize(exc)}")
+        return 1
+    finally:
+        await client.close()
 
 
 async def _serve(settings) -> int:
@@ -127,17 +150,19 @@ async def _serve(settings) -> int:
     except KeyboardInterrupt:
         app.stop()
     finally:
+        await app.close_slack()
         await bot.close()
         db.close()
     return 0
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="marketotify", description="Уведомления FunPay/PlayerOK в Telegram")
+    parser = argparse.ArgumentParser(prog="marketotify", description="Уведомления FunPay/PlayerOK в Telegram и Slack")
     parser.add_argument("--env", default=".env", help="Путь к .env (по умолчанию .env)")
     parser.add_argument("--check-config", action="store_true", help="Показать конфигурацию (секреты скрыты) и выйти")
     parser.add_argument("--check-auth", action="store_true", help="Проверить авторизацию площадок и выйти")
     parser.add_argument("--test-telegram", action="store_true", help="Отправить тестовое сообщение в Telegram и выйти")
+    parser.add_argument("--test-slack", action="store_true", help="Отправить одно тестовое сообщение Slack и выйти")
     parser.add_argument("--once", action="store_true", help="Один цикл опроса + отправка очереди, затем выход")
     return parser.parse_args(argv)
 
@@ -161,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_check_auth(settings))
     if args.test_telegram:
         return asyncio.run(_test_telegram(settings))
+    if args.test_slack:
+        return asyncio.run(_test_slack(settings))
     if args.once:
         return asyncio.run(_run_once(settings))
     try:
