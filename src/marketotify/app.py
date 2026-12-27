@@ -48,6 +48,7 @@ class Application:
         self._stop = asyncio.Event()
         self._wake: dict[str, asyncio.Event] = {}
         self._degraded_warned: set[str] = set()
+        self._error_since: dict[str, float] = {}
 
         if settings.funpay_enabled and settings.funpay_golden_key:
             self.connectors["funpay"] = FunPayConnector(
@@ -140,6 +141,17 @@ class Application:
             return max(1.0, self.settings.funpay_poll_interval)
         return max(1.0, self.settings.playerok_poll_interval)
 
+    def _should_alert_recovery(self, prev_status: str | None, downtime: float) -> bool:
+        """Алерт о восстановлении: только для auth-сбоев или длительных простоев."""
+        if not prev_status or prev_status == "ok":
+            return False
+        if prev_status == "auth_failed":
+            return True
+        return downtime >= max(0.0, self.settings.recovery_alert_min_seconds)
+
+    def _note_error_start(self, name: str) -> None:
+        self._error_since.setdefault(name, time.time())
+
     async def _connector_loop(self, name: str, connector: BaseConnector) -> None:
         interval = self._poll_interval(name)
         wake = self._wake[name]
@@ -151,7 +163,8 @@ class Application:
                 prev = self.db.get_health(name)
                 self.db.set_health(name, "ok", ok=True)
                 self._degraded_warned.discard(name)
-                if prev and prev.get("status") != "ok" and (prev.get("consecutive_errors") or 0) > 0:
+                downtime = time.time() - self._error_since.pop(name, time.time())
+                if self._should_alert_recovery(prev.get("status") if prev else None, downtime):
                     self.db.enqueue_alert(
                         f"✅ Подключение {name.upper()} восстановлено. "
                         "Новые сообщения снова отслеживаются.",
@@ -161,6 +174,7 @@ class Application:
                 if accepted:
                     logger.info("%s: новых сообщений принято: %d", name, accepted)
             except AuthError as exc:
+                self._note_error_start(name)
                 prev = self.db.get_health(name)
                 self.db.set_health(name, "auth_failed", sanitize(exc))
                 self.db.record_error(name, "auth", sanitize(exc))
@@ -175,11 +189,13 @@ class Application:
                 consecutive += 1
                 delay = 60.0
             except RateLimitError as exc:
+                self._note_error_start(name)
                 consecutive += 1
                 self.db.set_health(name, "rate_limited", sanitize(exc))
                 self.db.record_error(name, "rate_limit", sanitize(exc))
                 delay = exc.retry_after if exc.retry_after else min(interval * 4 * consecutive, 300.0)
             except Exception as exc:
+                self._note_error_start(name)
                 consecutive += 1
                 self.db.set_health(name, "error", sanitize(f"{type(exc).__name__}: {exc}"))
                 self.db.record_error(name, "poll", sanitize(f"{type(exc).__name__}: {exc}"))

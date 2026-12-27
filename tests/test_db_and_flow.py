@@ -97,6 +97,23 @@ def test_outbox_unknown_not_retried(db, settings):
     assert db.stats()["outbox_unknown"] == 1
 
 
+def test_recovery_alert_threshold(db, settings):
+    import httpx
+    from marketotify.app import Application
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    app = Application(settings, db, TelegramBot(settings.telegram_bot_token, transport=httpx.MockTransport(handler)))
+    # Короткие сетевые сбои не должны спамить алертами о восстановлении.
+    assert app._should_alert_recovery("error", downtime=10) is False
+    assert app._should_alert_recovery("rate_limited", downtime=179) is False
+    assert app._should_alert_recovery("error", downtime=180) is True
+    assert app._should_alert_recovery("auth_failed", downtime=1) is True
+    assert app._should_alert_recovery("ok", downtime=9999) is False
+    assert app._should_alert_recovery(None, downtime=9999) is False
+
+
 def test_app_drain_sends(db, settings):
     import httpx
     from marketotify.app import Application

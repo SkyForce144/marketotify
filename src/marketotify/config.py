@@ -78,6 +78,9 @@ class Settings:
     log_level: str = "INFO"
     outbox_max_attempts: int = 8
     catch_up_max_age: float = 86400.0
+    # Оповещать о восстановлении подключения, только если сбой длился не меньше
+    # этого времени (сек). Короткие сетевые всплески игнорируются, чтобы не спамить.
+    recovery_alert_min_seconds: float = 180.0
 
     @property
     def admin_ids(self) -> set[int]:
@@ -138,4 +141,5 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         outbox_max_attempts=_env_int("OUTBOX_MAX_ATTEMPTS", 8),
         catch_up_max_age=_env_float("CATCH_UP_MAX_AGE", 86400.0),
+        recovery_alert_min_seconds=_env_float("RECOVERY_ALERT_MIN_SECONDS", 180.0),
     )
