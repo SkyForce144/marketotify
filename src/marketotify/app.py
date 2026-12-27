@@ -12,6 +12,8 @@ from .db import Database
 from .formatters import payload_for_event
 from .models import AuthError, IncomingMessage, RateLimitError
 from .security import sanitize
+from .slack_client import SlackWebhook, SlackError
+from .slack_format import slack_payload_for_event
 from .telegram_client import TelegramBot, TelegramError, TelegramRateLimited
 from .telegram_control import TelegramControlBot
 
@@ -35,14 +37,21 @@ class EventManager:
                 self.db.mark_seen(event)
                 return False
         payload = payload_for_event(event, self.settings.timezone_offset_hours)
-        return self.db.accept_event(event, payload)
+        slack_payload = None
+        if self.settings.slack_enabled:
+            slack_payload = slack_payload_for_event(
+                event, self.settings.timezone_offset_hours,
+                include_text=self.settings.slack_include_message_text,
+            )
+        return self.db.accept_event(event, payload, slack_payload=slack_payload)
 
 
 class Application:
-    def __init__(self, settings: Settings, db: Database, bot: TelegramBot):
+    def __init__(self, settings: Settings, db: Database, bot: TelegramBot, *, slack: SlackWebhook | None = None):
         self.settings = settings
         self.db = db
         self.bot = bot
+        self.slack = slack if slack is not None else (SlackWebhook(settings.slack_webhook_url) if settings.slack_enabled else None)
         self.events = EventManager(settings, db)
         self.connectors: dict[str, BaseConnector] = {}
         self._stop = asyncio.Event()
@@ -134,6 +143,46 @@ class Application:
             except Exception as exc:
                 logger.warning("Ошибка отправки очереди: %s", sanitize(exc))
                 await asyncio.wait_for(self._stop.wait(), timeout=5.0)
+
+    async def _drain_slack_once(self) -> int:
+        if self.slack is None:
+            return 0
+        item = self.db.claim_slack_due()
+        if not item:
+            return 0
+        key = item["event_key"]
+        try:
+            await self.slack.send(item["payload"])
+        except SlackError as exc:
+            if exc.retry_after is not None:
+                self.db.slack_rate_limit(exc.retry_after)
+            if exc.unknown:
+                self.db.finish_slack(key, "unknown", str(exc))
+            elif exc.permanent or item["attempts"] >= self.settings.outbox_max_attempts:
+                self.db.finish_slack(key, "failed", str(exc))
+                self.db.record_error(item["marketplace"], "slack_send", str(exc))
+            else:
+                delay = exc.retry_after if exc.retry_after is not None else min(2 ** item["attempts"] * 2, 300)
+                self.db.finish_slack(key, "queued", str(exc), max(1, delay))
+            return 0
+        self.db.finish_slack(key, "sent")
+        return 1
+
+    async def _slack_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self._drain_slack_once()
+            except Exception as exc:
+                logger.warning("Ошибка очереди Slack: %s", sanitize(exc))
+            # Slack Incoming Webhooks: не чаще одного сообщения в секунду.
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def close_slack(self) -> None:
+        if self.slack is not None:
+            await self.slack.close()
 
     # --- коннекторы ---
     def _poll_interval(self, marketplace: str) -> float:
@@ -237,6 +286,9 @@ class Application:
             asyncio.create_task(self.control.run(self._stop), name="telegram-control"),
             asyncio.create_task(self._watchdog_loop(), name="watchdog"),
         ]
+        if self.slack is not None:
+            self.db.recover_slack_inflight()
+            tasks.append(asyncio.create_task(self._slack_loop(), name="slack-outbox"))
         for name, connector in self.connectors.items():
             tasks.append(asyncio.create_task(self._connector_loop(name, connector), name=f"connector-{name}"))
         try:

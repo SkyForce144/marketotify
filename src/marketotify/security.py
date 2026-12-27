@@ -18,6 +18,7 @@ _TOKEN_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{20,}")
 _BOT_URL_RE = re.compile(r"(https?://api\.telegram\.org/bot)[^/\s'\"]+", re.I)
 _GOLDEN_RE = re.compile(r"golden_key=[^;\s'\"]+", re.I)
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9_\-\.]+", re.I)
+_SLACK_URL_RE = re.compile(r"https://hooks\.slack(?:-gov)?\.com/services/[^\s\'\"]+", re.I)
 _PLK_RE = re.compile(r"plk_[A-Za-z0-9_\-]+", re.I)
 
 
@@ -28,6 +29,7 @@ def sanitize(text: object) -> str:
     s = _TOKEN_RE.sub("<telegram-token>", s)
     s = _GOLDEN_RE.sub("golden_key=<redacted>", s)
     s = _BEARER_RE.sub("Bearer <redacted>", s)
+    s = _SLACK_URL_RE.sub("<slack-webhook>", s)
     s = _PLK_RE.sub("plk_<redacted>", s)
     return s
 

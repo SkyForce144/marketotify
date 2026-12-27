@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .security import mask_secret
+from .slack_client import valid_slack_webhook
 
 
 def _load_dotenv(path: Path) -> None:
@@ -62,6 +63,10 @@ class Settings:
     telegram_chat_id: int = 0
     telegram_admin_ids: tuple[int, ...] = ()
 
+    slack_enabled: bool = False
+    slack_webhook_url: str = ""
+    slack_include_message_text: bool = False
+
     funpay_enabled: bool = False
     funpay_golden_key: str = ""
     funpay_user_agent: str = ""
@@ -95,6 +100,8 @@ class Settings:
             problems.append("TELEGRAM_BOT_TOKEN не задан")
         if not self.telegram_chat_id:
             problems.append("TELEGRAM_CHAT_ID не задан")
+        if self.slack_enabled and not valid_slack_webhook(self.slack_webhook_url):
+            problems.append("SLACK_ENABLED=true, но SLACK_WEBHOOK_URL не является действительным HTTPS webhook Slack")
         if self.funpay_enabled and not self.funpay_golden_key:
             problems.append("FUNPAY_ENABLED=true, но FUNPAY_GOLDEN_KEY пуст")
         if self.playerok_enabled and not self.playerok_api_token:
@@ -109,6 +116,7 @@ class Settings:
                 f"Telegram token: {mask_secret(self.telegram_bot_token)}",
                 f"Telegram chat_id: {self.telegram_chat_id or '(не задан)'}",
                 f"Admin IDs: {sorted(self.admin_ids) or '(не заданы)'}",
+                f"Slack: enabled={self.slack_enabled} webhook={'(configured)' if self.slack_webhook_url else '(не задан)'} include_text={self.slack_include_message_text}",
                 f"FunPay: enabled={self.funpay_enabled} key={mask_secret(self.funpay_golden_key)} poll={self.funpay_poll_interval}s",
                 f"PlayerOK: enabled={self.playerok_enabled} token={mask_secret(self.playerok_api_token)} poll={self.playerok_poll_interval}s",
                 f"Timezone offset: UTC{self.timezone_offset_hours:+g}",
@@ -124,6 +132,9 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=int(chat_raw) if chat_raw.lstrip("-").isdigit() else 0,
         telegram_admin_ids=_env_ids("TELEGRAM_ADMIN_IDS"),
+        slack_enabled=_env_bool("SLACK_ENABLED", False),
+        slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", "").strip(),
+        slack_include_message_text=_env_bool("SLACK_INCLUDE_MESSAGE_TEXT", False),
         funpay_enabled=_env_bool("FUNPAY_ENABLED", False),
         funpay_golden_key=os.getenv("FUNPAY_GOLDEN_KEY", "").strip(),
         funpay_user_agent=os.getenv(

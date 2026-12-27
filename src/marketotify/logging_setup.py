@@ -6,6 +6,9 @@ from pathlib import Path
 
 
 def setup_logging(log_dir: str, level: str = "INFO") -> logging.Logger:
+    # HTTP-клиенты логируют полные URL (включая webhook Slack и token Telegram).
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     directory = Path(log_dir)
     directory.mkdir(parents=True, exist_ok=True)
     root = logging.getLogger("marketotify")
