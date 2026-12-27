@@ -1,0 +1,16 @@
+[Unit]
+Description=MarketNotify - FunPay/PlayerOK Telegram notifications
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/marketotify
+ExecStart=/opt/marketotify/.venv/bin/python -m marketotify --env .env
+Restart=always
+RestartSec=10
+Environment=PYTHONPATH=/opt/marketotify/src
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
